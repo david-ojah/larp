@@ -1002,6 +1002,15 @@ impl Module {
             let (a, b) = (kinds[i as usize], kinds[f as usize]);
             a != 0 && b != 0 && a != b
         };
+        // A value kept apart from the first of its key (by kind, above) is the
+        // first of its own kind for that key: later equal values of that kind
+        // merge into it rather than each staying apart. One map for `known`
+        // (undone as the walk leaves a block, like `known`), one for the
+        // block's reads and one for its joins (both cleared with theirs).
+        let mut alt_known: FxHashMap<(u32, u8), u32> = FxHashMap::default();
+        let mut alt_known_undo: Vec<(u32, u8)> = Vec::new();
+        let mut alt_read: FxHashMap<(u32, u8), u32> = FxHashMap::default();
+        let mut alt_joins: FxHashMap<(u32, u8), u32> = FxHashMap::default();
         let effects = self.effects();
         let tree = self.dominator_tree();
         let fixed = (passes & FIXED != 0).then(|| (!self.stores_to_buffers(), self.fixed_funcs()));
@@ -1054,15 +1063,18 @@ impl Module {
         let (yes, no) = (self.bool(true), self.bool(false));
         enum Step {
             Enter(usize),
-            Leave(usize, usize, usize),
+            Leave(usize, usize, usize, usize),
         }
         let mut steps = vec![Step::Enter(0)];
         while let Some(step) = steps.pop() {
             let b = match step {
                 Step::Enter(b) => b,
-                Step::Leave(known_mark, bits_mark, cmp_mark) => {
+                Step::Leave(known_mark, bits_mark, cmp_mark, alt_mark) => {
                     for (hash, idx) in known_undo.drain(known_mark..) {
                         known.remove(hash, idx);
+                    }
+                    for key in alt_known_undo.drain(alt_mark..) {
+                        alt_known.remove(&key);
                     }
                     for idx in facts.bits_undo.drain(bits_mark..) {
                         facts.bits[idx as usize] = 0;
@@ -1076,6 +1088,7 @@ impl Module {
             let known_mark = known_undo.len();
             let bits_mark = facts.bits_undo.len();
             let cmp_mark = facts.compares_undo.len();
+            let alt_mark = alt_known_undo.len();
             // Reached from one block alone, by one side of its branch: the
             // condition is that side's, here and in every block below.
             if passes & FACTS != 0
@@ -1095,9 +1108,11 @@ impl Module {
                 _ => v,
             };
             read.clear();
+            alt_read.clear();
             // Two joins of the same values from the same blocks are one.
             if passes & REUSE != 0 && self.blocks[b].phis.len() > 1 {
                 joins.clear();
+                alt_joins.clear();
                 for &p in &self.blocks[b].phis {
                     if repl[p as usize].is_some() {
                         continue;
@@ -1122,7 +1137,20 @@ impl Module {
                             repl[p as usize] = Some(first);
                             changed = true;
                         }
-                        Some(_) => {}
+                        Some(&first) => {
+                            // Apart by kind: the first of this kind, if any.
+                            let V::Inst(f) = first else { unreachable!() };
+                            let slot = (f, index_kinds[p as usize]);
+                            match alt_joins.get(&slot) {
+                                Some(&r) => {
+                                    repl[p as usize] = Some(V::Inst(r));
+                                    changed = true;
+                                }
+                                None => {
+                                    alt_joins.insert(slot, p);
+                                }
+                            }
+                        }
                         None => {
                             joins.insert(key, V::Inst(p));
                         }
@@ -1174,7 +1202,18 @@ impl Module {
                             changed = true;
                             continue;
                         }
-                        Lookup::Hit(_) => {}
+                        Lookup::Hit(first) => {
+                            // Apart by kind: the first of this kind, if any.
+                            let V::Inst(f) = first else { unreachable!() };
+                            let slot = (f, index_kinds[i as usize]);
+                            if let Some(&r) = alt_known.get(&slot) {
+                                repl[i as usize] = Some(V::Inst(r));
+                                changed = true;
+                                continue;
+                            }
+                            alt_known.insert(slot, i);
+                            alt_known_undo.push(slot);
+                        }
                         Lookup::Inserted(hash) => known_undo.push((hash, i)),
                         Lookup::Unkeyable => {}
                     }
@@ -1184,17 +1223,28 @@ impl Module {
                 if passes & LOADS != 0
                     && matches!(class, Effect::Reads | Effect::Lanes)
                     && let Lookup::Hit(first) = read.get_or_insert(&self.insts, &self.types, i)
-                    && !kinds_apart(&index_kinds, i, first)
                 {
-                    if let V::Inst(f) = first {
-                        index_kinds[f as usize] |= index_kinds[i as usize];
+                    if !kinds_apart(&index_kinds, i, first) {
+                        if let V::Inst(f) = first {
+                            index_kinds[f as usize] |= index_kinds[i as usize];
+                        }
+                        repl[i as usize] = Some(first);
+                        changed = true;
+                        continue;
                     }
-                    repl[i as usize] = Some(first);
-                    changed = true;
-                    continue;
+                    // Apart by kind: the first of this kind, if any.
+                    let V::Inst(f) = first else { unreachable!() };
+                    let slot = (f, index_kinds[i as usize]);
+                    if let Some(&r) = alt_read.get(&slot) {
+                        repl[i as usize] = Some(V::Inst(r));
+                        changed = true;
+                        continue;
+                    }
+                    alt_read.insert(slot, i);
                 }
                 if class == Effect::Writes {
                     read.clear();
+                    alt_read.clear();
                 }
                 kept.push(i);
             }
@@ -1204,7 +1254,7 @@ impl Module {
                 let c = if has_bits { known_bit(&facts.bits, c) } else { c };
                 self.blocks[b].term = Some(Term::CondBr(c, t, f));
             }
-            steps.push(Step::Leave(known_mark, bits_mark, cmp_mark));
+            steps.push(Step::Leave(known_mark, bits_mark, cmp_mark, alt_mark));
             for &c in tree.children[b].iter().rev() {
                 steps.push(Step::Enter(c));
             }
@@ -1962,6 +2012,61 @@ mod tests {
             args[1]
         };
         (index(&m, first), index(&m, second))
+    }
+
+    /// The index of each of three heap handles made from one value computed three times, the
+    /// handles' non-uniform marks `flags`, after [`REUSE`].
+    fn three_handle_indices(flags: [bool; 3]) -> [V; 3] {
+        let mut m = Module::default();
+        let (i32t, void) = (m.int(32), m.void());
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let tid_ty = m.func_ty(i32t, vec![i32t, i32t]);
+        m.ptr(tid_ty);
+        let tid = m.function("dx.op.threadIdInGroup.i32", tid_ty, Some(Attr::ReadNone), false);
+        let bool_t = m.int(1);
+        let heap_ty = m.func_ty(i32t, vec![i32t, i32t, bool_t, bool_t]);
+        m.ptr(heap_ty);
+        let heap = m.function("dx.op.createHandleFromHeap", heap_ty, Some(Attr::ReadNone), false);
+        let sink_ty = m.func_ty(void, vec![i32t, i32t, i32t, i32t]);
+        m.ptr(sink_ty);
+        let sink = m.function("dx.op.sink", sink_ty, Some(Attr::NoUnwind), false);
+        let b = m.new_block();
+        let (k95, k0, k1, k218) = (m.i32(95), m.i32(0), m.i32(1), m.i32(218));
+        let no = m.bool(false);
+        let lane = m.call(b, tid, vec![k95, k0]);
+        let mut handles = Vec::new();
+        for flag in flags {
+            let index = m.bin(b, Bin::Add, lane, k1);
+            let flag = m.bool(flag);
+            handles.push(m.call(b, heap, vec![k218, index, no, flag]));
+        }
+        m.call(b, sink, vec![k0, handles[0], handles[1], handles[2]]);
+        m.terminate(b, Term::Ret);
+        m.optimise(REUSE);
+        let index = |m: &Module, h: V| {
+            let V::Inst(i) = h else { panic!() };
+            let Op::Call(_, args) = &m.insts[i as usize].op else { panic!() };
+            args[1]
+        };
+        [index(&m, handles[0]), index(&m, handles[1]), index(&m, handles[2])]
+    }
+
+    #[test]
+    fn indices_of_one_kind_still_merge_after_one_of_the_other_kind() {
+        // Uniform, then two non-uniform: the two non-uniform indices are one value, apart from
+        // the uniform one (not one value each).
+        let [u, n1, n2] = three_handle_indices([false, true, true]);
+        assert_ne!(u, n1);
+        assert_eq!(n1, n2);
+        // The other way round.
+        let [n, u1, u2] = three_handle_indices([true, false, false]);
+        assert_ne!(n, u1);
+        assert_eq!(u1, u2);
+        // All of one kind: one value.
+        let [a, b, c] = three_handle_indices([true, true, true]);
+        assert!(a == b && b == c);
     }
 
     #[test]
