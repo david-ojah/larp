@@ -1941,12 +1941,13 @@ fn next(worker: usize) -> Arc<Pending> {
 /// Fewer on a PC with less memory ([`default_workers_for`]), and more
 /// while the title is held at its menu ([`hold_workers_for`]): the second
 /// count, of which those past the first leave when the hold ends.
-/// `LARP_PRELOAD_THREADS` (or `LARP_PRELOAD_CPU`) sets one count for both:
+/// On AMD the default is capped at 8: the driver's compiler (`amdxc64`)
+/// crashes under heavy parallel load (`larp #208`). An explicit
+/// `LARP_PRELOAD_THREADS` (or `LARP_PRELOAD_CPU`) value still wins:
 /// `low`, `medium`, `high`, `max` or a number.
 fn worker_count() -> (usize, usize) {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let ram_gib = total_ram_gib();
-    let default = default_workers_for(logical, ram_gib);
     let env_val = std::env::var("LARP_PRELOAD_THREADS")
         .or_else(|_| std::env::var("LARP_PRELOAD_CPU"))
         .ok();
@@ -1958,12 +1959,39 @@ fn worker_count() -> (usize, usize) {
         Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)),
         None => None,
     };
-    let (workers, while_held) = match asked {
-        Some(n) => (n, n),
-        None => (default, hold_workers_for(logical, ram_gib)),
-    };
+    let is_amd = asked.is_none() && amd_host();
+    let (workers, while_held) = effective_workers_for(asked, logical, ram_gib, is_amd);
+    if is_amd {
+        tracing::info!(
+            workers,
+            while_held,
+            logical,
+            "host pipeline workers: AMD default capped at 8 (amdxc64 compiler crashes, larp #208; LARP_PRELOAD_THREADS wins)"
+        );
+    }
     tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
     (workers, while_held)
+}
+
+/// Whether the host GPU is an AMD card.
+fn amd_host() -> bool {
+    static AMD: OnceLock<bool> = OnceLock::new();
+    *AMD.get_or_init(|| crate::host::host().is_some_and(|h| h.is_amd()))
+}
+
+fn effective_workers_for(asked: Option<usize>, logical: usize, ram_gib: Option<u64>, is_amd: bool) -> (usize, usize) {
+    match asked {
+        Some(n) => (n, n),
+        None => {
+            let workers = default_workers_for(logical, ram_gib);
+            let while_held = hold_workers_for(logical, ram_gib);
+            if is_amd {
+                (workers.min(8), while_held.min(8))
+            } else {
+                (workers, while_held)
+            }
+        }
+    }
 }
 
 /// Installed physical RAM in GiB (rounded down), or `None` if unavailable.
@@ -2734,6 +2762,14 @@ mod tests {
         assert!(!leaves(9, 9, true));
         assert!(leaves(9, 9, false));
         assert!(leaves(11, 9, false));
+    }
+
+    #[test]
+    fn amd_default_workers_cap_at_8_unless_overridden() {
+        assert_eq!(effective_workers_for(None, 32, Some(64), true), (8, 8));
+        assert_eq!(effective_workers_for(None, 12, Some(15), true), (4, 4));
+        assert_eq!(effective_workers_for(Some(16), 32, Some(64), true), (16, 16));
+        assert_eq!(effective_workers_for(None, 32, Some(64), false), (16, 16));
     }
 
     #[test]
