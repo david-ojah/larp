@@ -429,6 +429,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             })
             .collect();
         let missing: Vec<usize> = REQUIRED.into_iter().chain([OUTPUT]).filter(|&i| host[i].is_none()).collect();
+        let mut staged = host[OUTPUT].and_then(|out| crate::upscale_output::prepare(list, out));
         let mut result = None;
         if missing.is_empty() {
             let mut d = title;
@@ -436,7 +437,12 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             d.command_list = list.list.as_raw();
             for (i, resource) in d.resources.iter_mut().enumerate() {
                 let stated = if moved.iter().any(|m| m.0 == i) { needs(i) } else { title.resources[i].state };
-                *resource = match host[i] {
+                let target = if i == OUTPUT {
+                    staged.as_ref().map_or(host[i], |s| Some(s.resource()))
+                } else {
+                    host[i]
+                };
+                *resource = match target {
                     Some(h) => ffx::resource(h, stated),
                     None => ffx::Resource::NONE,
                 };
@@ -454,7 +460,17 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             // SAFETY: the runtime's context, an open host list and live
             // host resources.
             result = Some(unsafe { (api.dispatch)(&mut *context, &d.header) });
+            if result == Some(ffx::OK) {
+                if let (Some(staging), Some(out)) = (staged.take(), host[OUTPUT]) {
+                    staging.finish(list, state, out, d.upscale);
+                }
+            } else if let Some(staging) = staged.take() {
+                staging.abort(list);
+            }
         } else {
+            if let Some(staging) = staged.take() {
+                staging.abort(list);
+            }
             SKIPPED.fetch_add(1, Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Relaxed) {
